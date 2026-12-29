@@ -15,16 +15,18 @@ press rows, in input order.
 ## How it works
 
 1. Group boards by shape. Each integer holds the same cell across up to
-   2,048 boards, so one XOR updates the entire group.
+   3,200 boards, so one XOR updates the entire group.
 2. Fixing the first press row forces every later row. Chasing to the bottom
-   leaves one equation per column. Elimination over GF(2) gives a particular
-   solution and a basis for all changes that leave the lights off.
+   leaves one equation per column. The high bits carry the coefficients
+   while the low bits carry the boards. Elimination over GF(2) gives a
+   particular solution and a basis for all changes that leave the lights off.
 3. Group cells by which basis vectors toggle them. A group of size `s` with
    `p` presses contributes `2p - s` to the signed total. Toggling it reverses
    the sign. A Walsh–Hadamard transform computes these totals for every
    combination, including all 256 on a 9×9 board.
-4. Add the cell count and halve each total to recover the exact press count.
-   Keep a minimum independently for each board, then restore the input order.
+4. Adding the cell count gives twice the press count. Compare these even
+   counts directly. A borrow from a neighboring board can change a difference
+   by one, so it can only affect ties. Restore the original board order.
 
 The contest guarantees solvable boards with both dimensions from 3 to 10.
 The implementation also handles dimensions through 16. An inconsistent
