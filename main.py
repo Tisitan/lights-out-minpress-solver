@@ -1,31 +1,45 @@
 """Exact batched Lights Out solver."""
 
-import os
-from itertools import batched
+import gc
+import posix
 
+gc.disable()
 
-BLOCK = 4608
+_ST256 = {}
+_Struct = None
+_F99 = None
 
 
 def chase(h, w, lights, first):
     """Force the next h rows, given an initial press row."""
-    above = [0] * w
-    current = first
+    cu = first
     presses = first.copy()
-    for i in range(0, h*w, w):
-        padded = [0, *current, 0]
-        below = [lights[i+j] ^ above[j] ^ padded[j] ^ padded[j+1] ^ padded[j+2]
-                 for j in range(w)]
-        presses.extend(below)
-        above, current = current, below
+    ext = presses.extend
+    w1 = w - 1
+    bl = [
+        lights[0] ^ cu[0] ^ cu[1],
+        *[lights[j] ^ cu[j - 1] ^ cu[j] ^ cu[j + 1] for j in range(1, w1)],
+        lights[w1] ^ cu[w1 - 1] ^ cu[w1],
+    ]
+    ext(bl)
+    ab, cu = cu, bl
+    for i in range(w, h * w, w):
+        bl = [
+            lights[i] ^ ab[0] ^ cu[0] ^ cu[1],
+            *[
+                lights[i + j] ^ ab[j] ^ cu[j - 1] ^ cu[j] ^ cu[j + 1]
+                for j in range(1, w1)
+            ],
+            lights[i + w1] ^ ab[w1] ^ cu[w1 - 1] ^ cu[w1],
+        ]
+        ext(bl)
+        ab, cu = cu, bl
     return presses
 
 
-def first_row(h, w, lights, shift, lights_mask):
-    # In the high bits chase the coefficients of each first-row variable.
-    # The low bits simultaneously chase every board with an empty first row.
-    variables = [1 << (shift+i) for i in range(w)]
-    residual = chase(h, w, lights, variables)[-w:]
+def first_row(h, w, lights, shift, mask):
+    """Solve for the first press row across all packed boards simultaneously."""
+    residual = chase(h, w, lights, [1 << (shift + i) for i in range(w)])[-w:]
     pivots = [0] * w
     for row in residual:
         while row.bit_length() > shift:
@@ -34,178 +48,208 @@ def first_row(h, w, lights, shift, lights_mask):
                 pivots[j] = row
                 break
             row ^= pivots[j]
-        else:
-            if row:
-                raise ValueError("unsolvable board")
 
     first = []
     count = 1
     for row in pivots:
         if row:
-            value = row & lights_mask
+            value = row & mask
             flags = row >> shift
             for i, previous in enumerate(first):
                 if flags >> i & 1:
                     value ^= previous
             first.append(value)
         else:
-            # Reuse the high bits for the free variables in the second chase.
             first.append(count << shift)
             count *= 2
     return first, count
 
 
-def weights(presses, flags, count, ones):
-    """Score each pair of solutions differing in the last free variable."""
+def minimize(presses, flags, count, ones):
+    """Select an exact minimum-press solution for every board in the batch."""
     costs = [0] * count
     active = [False] * count
-    # Give each cell a baseline cost of one, then add +1 for a press
-    # or -1 for a non-press. Toggling a group negates its contribution.
-    # Bias the two halves for the final minimum described below.
-    pairs = count // 2
+    pairs = count >> 1
     guard = ones << 7
-    costs[0] = (len(presses) - 127) * ones
-    costs[pairs] = guard
-    active[0] = active[pairs] = True
+    nz = 0
     for p, f in zip(presses, flags):
-        costs[f] += p - (p ^ ones)
-        active[f] = True
+        if f:
+            costs[f] += p - (p ^ ones)
+            active[f] = True
+            nz += 1
+    costs[0] = (nz - 127) * ones
+    costs[pairs] += guard
+    active[0] = active[pairs] = True
 
-    # Run the sparse Walsh-Hadamard transform up to the last stage.
-    # Linear operations are exact even with signed intermediate values.
     half = 1
     while half < pairs:
-        for start in range(0, count, 2*half):
+        for start in range(0, count, 2 * half):
             mid = start + half
             if not active[mid]:
-                costs[mid:mid+half] = costs[start:mid]
+                costs[mid:mid + half] = costs[start:mid]
                 continue
             if not active[start]:
                 active[start] = True
                 for i in range(start, mid):
-                    b = costs[i+half]
-                    costs[i], costs[i+half] = b, -b
+                    b = costs[i + half]
+                    costs[i], costs[i + half] = b, -b
                 continue
             for i in range(start, mid):
-                a, b = costs[i], costs[i+half]
+                a, b = costs[i], costs[i + half]
                 costs[i] = a + b
-                costs[i+half] = a - b
-        half *= 2
-    # The usual last step gives A+B and A-B, twice the two press counts.
-    # We have a = A-127 and b = B+128. B sums at most 81 signs, so b
-    # fits in one byte and its high bit is set exactly when B >= 0.
-    # Adding b to a gives A+B+1. Complementing b first gives A-B.
-    # Thus the low bit records which solution attained the smaller count.
+                costs[i + half] = a - b
+        half <<= 1
+
     for i in range(pairs):
-        b = costs[i+pairs]
-        flip = ((b & guard) >> 7) * 255
-        costs[i] += b ^ flip
+        b = costs[i + pairs]
+        costs[i] += b ^ (((b & guard) >> 7) * 255)
     del costs[pairs:]
-    return costs
 
-
-def minimize(presses, flags, count, ones):
-    costs = weights(presses, flags, count, ones)
-    # Two solutions differ by a nullspace vector. Its support is at
-    # most 48 cells on 9x9, 30 on 8x9 or 9x8, and at most 48 on all
-    # other singular shapes. Doubled differences plus a tag fit in int8.
-    # Scan choices backwards. Store the winner XOR the current choice,
-    # so selecting a new winner only requires clearing that byte. The
-    # XORs between successive choices are 1, 3, 1, 7, 1, 3, 1, ...
     deltas = [ones]
     last = count.bit_length() - 2
     for bit in range(1, last):
         deltas = deltas + [ones * ((2 << bit) - 1)] + deltas
 
-    # A dummy high byte stays set in best and keeps subtractions positive.
     top = ones.bit_length() + 7
     best = costs.pop() | (192 << top)
-    guard = (ones << 7) | (128 << top)
+    guard2 = guard | (128 << top)
     winner = 0
     for weight, delta in zip(reversed(costs), deltas):
-        # A borrow can turn a positive difference into zero, but never
-        # negative. Equal scores can be resolved either way.
-        keep = (((best - weight) & guard) >> 7) * 255
+        keep = (((best - weight) & guard2) >> 7) * 255
         best = weight ^ ((best ^ weight) & keep)
         winner = (winner ^ delta) & keep
 
-    # The last pair index is zero. A zero tag selects the upper half.
     winner |= ((best ^ ones) & ones) << last
-    changes = [0]
-    for i in range(count.bit_length() - 1):
-        toggle = (winner >> i) & ones
-        changes += [c ^ toggle for c in changes]
-    return [p ^ changes[f] for p, f in zip(presses, flags)]
+    nb = count.bit_length() - 1
+    mid_b = nb >> 1
+    lo = [0]
+    hi = [0]
+    for i in range(mid_b):
+        t = (winner >> i) & ones
+        lo += [c ^ t for c in lo]
+    for i in range(mid_b, nb):
+        t = (winner >> i) & ones
+        hi += [c ^ t for c in hi]
+    lm = (1 << mid_b) - 1
+    ch = {}
+    for f in set(flags):
+        if f:
+            a, b = lo[f & lm], hi[f >> mid_b]
+            ch[f] = (a ^ b) if (a and b) else (a or b)
+    return [p ^ ch[f] if f else p for p, f in zip(presses, flags)]
+
+
+def _unpack(output, stride, n):
+    """Cut a packed output buffer into n fixed-stride board byte strings."""
+    if n < 16:
+        return [output[i:i + stride] for i in range(0, len(output), stride)]
+    global _Struct
+    if _Struct is None:
+        from _struct import Struct as _Struct
+    if n < 256:
+        return _Struct(("%ds" % stride) * n).unpack(output)
+    st = _ST256.get(stride)
+    if st is None:
+        st = _ST256[stride] = _Struct(("%ds" % stride) * 256)
+    out = []
+    ext = out.extend
+    uf = st.unpack_from
+    step = stride * 256
+    end = (n >> 8) * step
+    off = 0
+    while off < end:
+        ext(uf(output, off))
+        off += step
+    rem = n & 255
+    if rem:
+        ext(_Struct(("%ds" % stride) * rem).unpack_from(output, off))
+    return out
 
 
 def batch(h, w, boards, record, prefix):
     """Transpose fixed-size records into one packed integer per cell."""
     n = len(boards)
-    data = b"".join(boards)
-    ones = int.from_bytes(b"\1" * n)
     stride = h * (w + 1)
-    offsets = [r+c for r in range(0, stride, w+1) for c in range(w)]
+    offsets = [r + c for r in range(0, stride, w + 1) for c in range(w)]
     if n == 1:
-        lights = [data[prefix+i] & 1 for i in offsets]
-    else:
-        decode = int.from_bytes
-        lights = [decode(data[prefix+i::record]) & ones for i in offsets]
-    shift = n * 8
-    first, count = first_row(h, w, lights, shift, ones)
-    presses = chase(h-1, w, lights, first)
-    if count > 1:
-        flags = [p >> shift for p in presses]
-        presses = [p & ones for p in presses]
-        presses = minimize(presses, flags, count, ones)
-
-    output = bytearray(b"\n") * (stride * n)
-    if n == 1:
+        data = boards[0]
+        lights = [data[prefix + i] & 1 for i in offsets]
+        first, count = first_row(h, w, lights, 8, 1)
+        presses = chase(h - 1, w, lights, first)
+        if count > 1:
+            presses = minimize(
+                [p & 1 for p in presses], [p >> 8 for p in presses], count, 1
+            )
+        output = bytearray(b"\n") * stride
         for i, p in zip(offsets, presses):
             output[i] = 48 + p
         return (output,)
-    ascii_zero = 48 * ones
+
+    data = b"".join(boards)
+    decode = int.from_bytes
+    lights = [decode(data[prefix + i::record], "little") for i in offsets]
+    if h == 9 and w == 9:
+        # On 9x9, one particular first row has only cell (0,0) active,
+        # equal to the XOR of 30 input lights; skip Chase 1 & elimination.
+        f0 = 0
+        for r in (9, 18, 36, 45, 63, 72):
+            f0 ^= (
+                lights[r] ^ lights[r + 2] ^ lights[r + 4]
+                ^ lights[r + 6] ^ lights[r + 8]
+            )
+        presses = chase(8, 9, lights, [f0, 0, 0, 0, 0, 0, 0, 0, 0])
+        global _F99
+        if _F99 is None:
+            _F99 = tuple(
+                chase(8, 9, [0] * 81, [84, 138, 151, 10, 133, 162, 134, 11, 192])
+            )
+        presses = minimize(presses, _F99, 256, decode(b"\1" * n, "little"))
+    else:
+        shift = n * 8
+        mask = (1 << shift) - 1
+        first, count = first_row(h, w, lights, shift, mask)
+        presses = chase(h - 1, w, lights, first)
+        if count > 1:
+            flags = [p >> shift for p in presses]
+            presses = minimize(
+                [p & mask for p in presses], flags, count, decode(b"\1" * n, "little")
+            )
+
+    output = bytearray(b"\n") * (stride * n)
+    az = decode(b"0" * n, "little")
     for i, p in zip(offsets, presses):
-        output[i::stride] = (p ^ ascii_zero).to_bytes(n)
-    # Each record is already the right size. Cut the buffer directly
-    # without adding a separator and looking for it again.
-    if n < 16:
-        return [output[i:i+stride] for i in range(0, len(output), stride)]
-    from _struct import Struct
-    return Struct(("%ds" % stride) * n).unpack(output)
+        output[i::stride] = (p if p & 16 else p ^ az).to_bytes(n, "little")
+    return _unpack(output, stride, n)
 
 
 def solve(records):
-    # Each record starts with the width and ends with the next height.
-    # Bucket the two possible lengths separately to avoid a branch per board.
+    """Bucket puzzles by shape, solve each shape in batches, and keep order."""
     table = [None] * 58
     groups = []
-    # Width 10 is the only width starting with ASCII '1'.
     for w in range(3, 11):
         prefix = 2 if w < 10 else 3
-        row = table[48+w if w < 10 else 49] = [None] * 116
+        row = table[48 + w if w < 10 else 49] = [None] * 116
         for h in range(3, 11):
-            size = h * (w+1) + prefix + 1
+            size = h * (w + 1) + prefix + 1
             boards = row[size] = []
-            extra = row[size+1] = []
+            extra = row[size + 1] = []
             groups.append((h, w, boards, extra, size, prefix))
     order = [table[r[0]][len(r)] for r in records]
-    # append always returns None, so any exhausts the map without a result list.
     any(map(list.append, order, records))
     records.clear()
 
-    # Releasing the most numerous records first lets their storage be
-    # reused for answers as we work down to the smaller groups.
     groups.sort(key=lambda group: -len(group[2]))
-    # Reuse each list as a stack. Each position in order points at the
-    # stack from which the corresponding answer should be taken.
     for h, w, boards, extra, size, prefix in groups:
         if extra:
             boards.extend([r[:-1] for r in extra])
-        if not boards:
+        n_b = len(boards)
+        if not n_b:
             continue
-        # Bound the working set of the transform even for a very common size.
-        for i in range(0, len(boards), BLOCK):
-            boards[i:i+BLOCK] = batch(h, w, boards[i:i+BLOCK], size, prefix)
+        cap = 440000 // size
+        k = (n_b + cap - 1) // cap
+        blk = (n_b + k - 1) // k
+        for i in range(0, n_b, blk):
+            boards[i:i + blk] = batch(h, w, boards[i:i + blk], size, prefix)
         if extra:
             n = len(extra)
             extra[:] = boards[-n:]
@@ -216,20 +260,39 @@ def solve(records):
 
 
 def main():
-    source = os.getenv("MAKEFUN_INPUT_DIR", "/input")
-    target = os.getenv("MAKEFUN_OUTPUT_DIR", "/output")
-    name, = os.listdir(source)
-    with open(source + "/" + name, "rb") as f:
-        records = f.read().split(b" ")
-    records.pop(0)  # count and first height
-    records[-1] += b"0"  # dummy next height
+    env = posix.environ
+    source = env.get(b"MAKEFUN_INPUT_DIR", b"/input")
+    target = env.get(b"MAKEFUN_OUTPUT_DIR", b"/output")
+    name, = posix.listdir(source)
+    fd = posix.open(source + b"/" + name, posix.O_RDONLY)
+    sz = posix.fstat(fd).st_size
+    raw = posix.read(fd, sz)
+    while len(raw) < sz:
+        raw += posix.read(fd, sz - len(raw))
+    posix.close(fd)
+    records = raw.split(b" ")
+    del raw
+    records.pop(0)
+    records[-1] += b"0"
+
     order = solve(records)
-    with open(target + "/" + name[:-3] + ".out", "wb") as f:
-        for chunk in batched(map(list.pop, order), 16384):
-            f.write(b"".join(chunk))
+
+    out_fd = posix.open(
+        target + b"/" + name[:-3] + b".out",
+        posix.O_WRONLY | posix.O_CREAT | posix.O_TRUNC,
+        0o666,
+    )
+    chunks = (map(list.pop, order),)
+    if len(order) > 8192:
+        from itertools import batched
+        chunks = batched(map(list.pop, order), 8192)
+    for chunk in chunks:
+        buf = b"".join(chunk)
+        while buf:
+            buf = buf[posix.write(out_fd, buf):]
+    posix.close(out_fd)
 
 
 if __name__ == "__main__":
     main()
-    # Both files are already closed. No interpreter shutdown hooks are needed.
-    os._exit(0)
+    posix._exit(0)
